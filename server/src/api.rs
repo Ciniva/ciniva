@@ -588,6 +588,18 @@ async fn stream(State(ctx): State<Shared>, Path(id): Path<i64>, req: Request) ->
         .map_err(|e| ApiError(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map(Body::new);
     resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    if matches!(mime, "video/mp4" | "video/quicktime") && resp.status().is_success() {
+        let patches = crate::mp4tag::patches(std::path::Path::new(&path)).await;
+        if !patches.is_empty() {
+            let start = resp
+                .headers()
+                .get(header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("bytes ")?.split('-').next()?.parse().ok())
+                .unwrap_or(0);
+            resp = resp.map(|body| crate::mp4tag::apply(body, start, patches));
+        }
+    }
     Ok(resp)
 }
 

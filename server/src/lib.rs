@@ -7,6 +7,7 @@ pub mod hwaccel;
 pub mod index;
 pub mod library;
 pub mod live;
+pub mod mp4tag;
 pub mod parser;
 pub mod partial;
 pub mod plugins;
