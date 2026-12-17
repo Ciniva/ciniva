@@ -545,7 +545,16 @@ async fn tmdb_search(State(ctx): State<Shared>, Query(q): Query<TmdbSearchQuery>
     Ok(Json(value))
 }
 
+/// A file not probed yet (one still downloading whose start just arrived, or one added since the last scan) is probed
+/// now, so it can be played without waiting for the next scan.
 async fn file(State(ctx): State<Shared>, Path(id): Path<i64>) -> ApiResult<FileView> {
+    let unprobed: Option<(String,)> =
+        sqlx::query_as("SELECT path FROM files WHERE id = ? AND probe IS NULL AND kind != 'extra'").bind(id).fetch_optional(&ctx.db).await?;
+    if let Some((path,)) = unprobed {
+        if let Err(e) = library::probe_file(&ctx, id, std::path::Path::new(&path)).await {
+            tracing::debug!(path, "probe on open failed: {e:#}");
+        }
+    }
     Ok(Json(sqlx::query_as(&format!("{FILE_VIEW} WHERE f.id = ?")).bind(id).fetch_one(&ctx.db).await?))
 }
 
@@ -711,14 +720,13 @@ async fn start_session(ctx: &Shared, id: i64, request: crate::transcode::Request
     // ffmpeg reads a downloading file through the library stream so it waits for missing data. Keyframes come straight
     // from the container index (in-order downloads fetch it first) and aren't cached, since the file is incomplete.
     let duration = media.duration.unwrap_or(0.0);
-    let index_path = std::path::PathBuf::from(&path);
+    let index_path = crate::partial::on_disk(std::path::Path::new(&path));
     let keyframes = tokio::task::spawn_blocking(move || crate::index::keyframes(&index_path))
         .await
         .ok()
         .flatten()
         .filter(|k| crate::index::usable(k, duration));
-    let input = format!("http://127.0.0.1:{}/api/files/{id}/stream?token={}", ctx.cfg.port, ctx.internal_token);
-    Ok(ctx.transcoder.start_with(id, input.into(), media, request, crate::transcode::KeyframeSource::Known(keyframes)).await?)
+    Ok(ctx.transcoder.start_with(id, ctx.stream_url(id).into(), media, request, crate::transcode::KeyframeSource::Known(keyframes)).await?)
 }
 
 async fn transcode_start(
@@ -758,9 +766,22 @@ async fn transcode_segment(
     Path((sid, segment)): Path<(String, String)>,
     headers: axum::http::HeaderMap,
 ) -> Result<Response, ApiError> {
+    use crate::transcode::{NotReady, INIT_WAIT, SEGMENT_WAIT};
     let s = ctx.transcoder.get(&sid).await.ok_or_else(not_found)?;
+    // A segment of a file still downloading can take minutes. Hold the request for less than a player's time-out, then
+    // answer 503 so it asks again while ffmpeg keeps waiting for the data.
+    let path: Option<(String,)> = sqlx::query_as("SELECT path FROM files WHERE id = ?").bind(s.file_id).fetch_optional(&ctx.db).await?;
+    let downloading = match path {
+        Some((p,)) => ctx.partial.contains(std::path::Path::new(&p)).await,
+        None => false,
+    };
+    let hold = |normal: std::time::Duration| if downloading { DOWNLOAD_HOLD } else { normal };
+    let not_ready = |e: anyhow::Error| match e.downcast_ref::<NotReady>() {
+        Some(_) if downloading => ApiError(StatusCode::SERVICE_UNAVAILABLE, "waiting for the download".into()),
+        _ => e.into(),
+    };
     if segment == "init.mp4" {
-        let bytes = s.init_segment().await?;
+        let bytes = s.init_segment(hold(INIT_WAIT)).await.map_err(not_ready)?;
         return Ok(ranged(&headers, "video/mp4", bytes.to_vec()));
     }
     let n: u64 = segment
@@ -768,9 +789,11 @@ async fn transcode_segment(
         .or_else(|| segment.strip_suffix(".m4s"))
         .and_then(|n| n.parse().ok())
         .ok_or_else(not_found)?;
-    let bytes = s.media_segment(n).await?;
+    let bytes = s.media_segment(n, hold(SEGMENT_WAIT)).await.map_err(not_ready)?;
     Ok(ranged(&headers, s.content_type(), bytes))
 }
+
+const DOWNLOAD_HOLD: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Single byte range of a `len`-byte body; `None` when the header is absent or not a single range.
 fn byte_range(header: &str, len: usize) -> Option<Result<(usize, usize), ()>> {
@@ -840,6 +863,9 @@ async fn subtitle(State(ctx): State<Shared>, Path((id, track)): Path<(i64, Strin
         return Err(ApiError(StatusCode::UNPROCESSABLE_ENTITY, format!("{} subtitles are images and cannot be converted to text", sub.codec)));
     }
     let dir = ctx.cfg.data_dir.join("subtitles");
+    if ctx.partial.contains(std::path::Path::new(&path)).await {
+        return partial_subtitle(&ctx, &path, index).await;
+    }
     let vtt = |i: i64| dir.join(format!("{id}-{i}.vtt"));
     if !vtt(index).exists() {
         let _guard = SUBTITLE_LOCK.lock().await;
@@ -868,6 +894,22 @@ async fn subtitle(State(ctx): State<Shared>, Path((id, track)): Path<(i64, Strin
     }
     let bytes = tokio::fs::read(vtt(index)).await?;
     Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], bytes).into_response())
+}
+
+/// Cues of a file still downloading: read from what is on disk, never cached, so they are complete once it finishes.
+async fn partial_subtitle(ctx: &Shared, path: &str, index: i64) -> Result<Response, ApiError> {
+    let out = tokio::process::Command::new(&ctx.cfg.ffmpeg)
+        .args(["-v", "error", "-nostdin", "-err_detect", "ignore_err", "-i"])
+        .arg(crate::partial::on_disk(std::path::Path::new(path)))
+        .args(["-map", &format!("0:{index}"), "-c:s", "webvtt", "-f", "webvtt", "-"])
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if out.stdout.is_empty() {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "subtitles are not downloaded yet".into()));
+    }
+    Ok(([(header::CONTENT_TYPE, "text/vtt; charset=utf-8"), (header::CACHE_CONTROL, "no-store")], out.stdout).into_response())
 }
 
 #[derive(Deserialize)]

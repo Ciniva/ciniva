@@ -46,6 +46,19 @@ pub async fn patches(path: &Path) -> Vec<Patch> {
     .unwrap_or_default()
 }
 
+/// Rewrites the patched bytes that fall inside `buf`, which holds the file's bytes from `pos` on.
+pub fn patch(buf: &mut [u8], pos: u64, patches: &[Patch]) {
+    let len = buf.len() as u64;
+    for p in patches {
+        for (k, byte) in p.tag.iter().enumerate() {
+            let at = p.offset + k as u64;
+            if at >= pos && at < pos + len {
+                buf[(at - pos) as usize] = *byte;
+            }
+        }
+    }
+}
+
 /// `body` carries the file's bytes from `start` on; the patched bytes are replaced wherever they pass by.
 pub fn apply(body: Body, start: u64, patches: Vec<Patch>) -> Body {
     let mut pos = start;
@@ -55,14 +68,7 @@ pub fn apply(body: Body, start: u64, patches: Vec<Patch>) -> Body {
             let hit = patches.iter().any(|p| p.offset < pos + len && p.offset + 4 > pos);
             let out = if hit {
                 let mut v = b.to_vec();
-                for p in &patches {
-                    for (k, byte) in p.tag.iter().enumerate() {
-                        let at = p.offset + k as u64;
-                        if at >= pos && at < pos + len {
-                            v[(at - pos) as usize] = *byte;
-                        }
-                    }
-                }
+                patch(&mut v, pos, &patches);
                 Bytes::from(v)
             } else {
                 b

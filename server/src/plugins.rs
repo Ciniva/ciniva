@@ -42,6 +42,19 @@ pub fn routes() -> Router<Shared> {
         .route("/events", get(events))
 }
 
+/// POST `body` to `{plugin url}/{path}` with the service key, for calls Ciniva itself makes to a plugin.
+pub async fn call_plugin(ctx: &Shared, pid: &str, path: &str, body: Value) -> anyhow::Result<()> {
+    let Some(url) = ctx.plugins.read().await.get(pid).map(|l| l.url.clone()) else { anyhow::bail!("plugin {pid} is not registered") };
+    HTTP.post(format!("{url}/{path}"))
+        .header("X-Ciniva-Secret", ctx.cfg.plugin_secret.clone().unwrap_or_default())
+        .timeout(Duration::from_secs(10))
+        .json(&body)
+        .send()
+        .await?
+        .error_for_status()?;
+    Ok(())
+}
+
 fn forbidden() -> ApiError {
     ApiError(StatusCode::FORBIDDEN, "administrator only".into())
 }
@@ -79,6 +92,7 @@ async fn register(State(ctx): State<Shared>, Extension(id): Extension<Identity>,
     .bind(manifest.to_string())
     .execute(&ctx.db)
     .await?;
+    ctx.partial.heard(&pid);
     let fresh = ctx.plugins.write().await.insert(pid.clone(), Live { url, last_seen: Instant::now() }).is_none();
     if fresh {
         tracing::info!(plugin = %pid, "plugin registered");

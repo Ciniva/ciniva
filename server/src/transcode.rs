@@ -13,6 +13,22 @@ use std::{
 use tokio::{process::Child, sync::Mutex};
 
 pub const SEGMENT_SECS: f64 = 6.0;
+/// How long a request waits for a segment (or init segment) before giving up.
+pub const SEGMENT_WAIT: Duration = Duration::from_secs(45);
+pub const INIT_WAIT: Duration = Duration::from_secs(30);
+
+/// A segment was not ready in time; for a file still downloading, the client should just ask again.
+#[derive(Debug)]
+pub struct NotReady(pub String);
+
+impl std::fmt::Display for NotReady {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotReady {}
+
 const REMUX_LEAD: f64 = 1.0;
 const AHEAD_PAUSE: u64 = 30;
 const AHEAD_RESUME: u64 = 15;
@@ -601,7 +617,7 @@ impl Session {
 
     /// fMP4 init segment. Read once the run has written its first media segment (init is complete by then),
     /// then cached: later restarts rewrite the file with identical contents.
-    pub async fn init_segment(&self) -> Result<Arc<Vec<u8>>> {
+    pub async fn init_segment(&self, wait: Duration) -> Result<Arc<Vec<u8>>> {
         if !self.fmp4() {
             bail!("not an fMP4 stream");
         }
@@ -613,7 +629,7 @@ impl Session {
                 let running = self.running.lock().await;
                 running.as_ref().map_or(0, |r| r.start_segment)
             };
-            let path = self.segment(first).await?;
+            let path = self.segment(first, wait).await?;
             let bytes = tokio::fs::read(&path).await?;
             let head: Vec<u8> = mp4_boxes(&bytes)
                 .into_iter()
@@ -628,7 +644,7 @@ impl Session {
             return Ok(head);
         }
         let path = self.dir.join("init.mp4");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + wait;
         loop {
             {
                 let mut running = self.running.lock().await;
@@ -643,19 +659,19 @@ impl Session {
                 }
             }
             if Instant::now() > deadline {
-                bail!("timed out waiting for init segment");
+                return Err(NotReady("timed out waiting for init segment".into()).into());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     }
 
     /// Wait for segment `n`, (re)starting ffmpeg there when it is not being produced soon.
-    pub async fn segment(&self, n: u64) -> Result<PathBuf> {
+    pub async fn segment(&self, n: u64, wait: Duration) -> Result<PathBuf> {
         if n >= self.segment_count() {
             bail!("segment out of range");
         }
         let path = self.segment_path(n);
-        let deadline = Instant::now() + Duration::from_secs(45);
+        let deadline = Instant::now() + wait;
         loop {
             if self.ready(n).await {
                 self.playhead.store(n, std::sync::atomic::Ordering::Relaxed);
@@ -681,7 +697,7 @@ impl Session {
                 }
             }
             if Instant::now() > deadline {
-                bail!("timed out waiting for segment {n}");
+                return Err(NotReady(format!("timed out waiting for segment {n}")).into());
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -689,8 +705,8 @@ impl Session {
 
     /// Segment payload. Remuxed fMP4 segments are standalone MP4 files; serve only their fragments (the shared
     /// header goes out once as init.mp4).
-    pub async fn media_segment(&self, n: u64) -> Result<Vec<u8>> {
-        let path = self.segment(n).await?;
+    pub async fn media_segment(&self, n: u64, wait: Duration) -> Result<Vec<u8>> {
+        let path = self.segment(n, wait).await?;
         let bytes = tokio::fs::read(&path).await?;
         if !self.plan.remux || !self.fmp4() {
             return Ok(bytes);
@@ -732,6 +748,21 @@ impl Session {
             i += 1;
         }
         last
+    }
+
+    /// `-ss` (only past the start: seeking an MKV reads its index at the end of the file, which a download may not
+    /// have yet) and the input. A downloading file is read over HTTP; reconnect if that read is cut off.
+    fn input_args(&self, start: f64) -> Vec<String> {
+        let mut a = vec![];
+        let input = self.input.display().to_string();
+        if input.starts_with("http://") {
+            a.extend(["-reconnect", "1", "-reconnect_on_network_error", "1", "-reconnect_delay_max", "10"].map(String::from));
+        }
+        if start > 0.0 {
+            a.extend(["-ss".into(), format!("{start:.6}")]);
+        }
+        a.extend(["-i".into(), input]);
+        a
     }
 
     fn spawn(&self, start_segment: u64) -> Result<Running> {
@@ -779,7 +810,7 @@ impl Session {
         // keyframe. Timestamps are shifted by -ss, so offsetting by the same value restores source time.
         let start = if i == 0 { 0.0 } else { self.bounds[i] + 0.2 };
         let mut a: Vec<String> = vec!["-hide_banner".into(), "-nostdin".into(), "-v".into(), "warning".into(), "-y".into()];
-        a.extend(["-ss".into(), format!("{start:.6}"), "-i".into(), self.input.display().to_string()]);
+        a.extend(self.input_args(start));
         a.extend(["-map".into(), "0:v:0".into(), "-c:v".into(), "copy".into()]);
         if let Some(bsf) = dovi_strip(&self.media, &self.request) {
             a.extend(["-bsf:v".into(), bsf.into()]);
@@ -842,7 +873,7 @@ impl Session {
         } else {
             a.extend(hwaccel::init_args(d));
         }
-        a.extend(["-ss".into(), format!("{start:.3}"), "-i".into(), self.input.display().to_string()]);
+        a.extend(self.input_args(start));
 
         let mut vf: Vec<String> = vec![];
         if gpu_chain {

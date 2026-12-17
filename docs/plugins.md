@@ -48,6 +48,12 @@ Conventional paths:
 - `GET ui/streams/{stream}` → `Stream` (only for plugins that offer live streams; Ciniva calls it, never a client)
 - anything a `Call` names → `Result`
 
+Calls Ciniva makes on its own (same `X-Ciniva-Secret` header, JSON body):
+
+- `POST downloads/want` with `{ "path" }`: a player is waiting for that file, which this plugin reported as still
+  downloading; fetch it first (for qBittorrent: highest file priority, sequential, first and last pieces first). Sent at
+  most every 30 s per file while the player waits. Answer 204, or 404 for a file the plugin doesn't know.
+
 `Context` for actions: `{ "kind": "show"|"season"|"movie", "id": <ciniva id>, "tmdb_id", "title", "year", "season"?, "missing"?: [{ "season", "episode", "title" }] }`
 
 ## Views
@@ -107,7 +113,10 @@ A plugin with live channels should also answer `GET ui/channels` →
   that are still downloading. `path` is the file inside a media folder (a trailing `.!qB` is ignored), `size` its final
   size and `ranges` the byte ranges already on disk. Library streams of these files wait for missing bytes, the scanner
   leaves them alone until they finish, and a folder Ciniva doesn't know yet is scanned right away. Report every few
-  seconds, replacing the previous report; an item is forgotten 60 s after its last report.
+  seconds, replacing the previous report. A file that drops out of the report counts as finished and is re-read at
+  once, so don't send a report that is missing files only because the download client couldn't be read: skip that
+  round instead. Without new reports the last one stands (streams then also read data that reached the disk since);
+  a plugin's items are forgotten only after 6 h without a report or heartbeat from it.
 - All library endpoints (`/api/shows/{id}`, `/api/shows/{id}/seasons/{n}`, `/api/search`, …).
 
 ## Clients

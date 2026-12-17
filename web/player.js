@@ -128,7 +128,7 @@ export async function openPlayer({ fileId, title, subtitle, startAt, next, reuse
   const base = `/files/${fileId}`;
   const file = await api(base);
   if (!file.probe) {
-    toast('This file has not been analysed yet. Try again after the scan finishes.', 'error');
+    toast('This file cannot be read yet: its start may still be downloading, or the scan has not reached it. Try again shortly.', 'error');
     return;
   }
   const probe = file.probe;
@@ -322,7 +322,18 @@ export async function openPlayer({ fileId, title, subtitle, startAt, next, reuse
       const Hls = window.Hls;
       const useNative = caps.nativeHls && (isApple || !Hls?.isSupported());
       if (!useNative && Hls?.isSupported()) {
-        const hls = new Hls({ startPosition: position || 0, maxBufferLength: 30, backBufferLength: 60, fragLoadingMaxRetry: 6 });
+        // The server holds a segment of a file still downloading for 20 s, then answers 503: keep asking without
+        // tearing the session down (that would restart ffmpeg).
+        const waitForDownload = (_c, count, _timeout, res, retry) => (res?.code === 503 ? count < 90 : retry);
+        const fragLoadPolicy = {
+          default: {
+            maxTimeToFirstByteMs: 30000,
+            maxLoadTimeMs: 120000,
+            timeoutRetry: { maxNumRetry: 4, retryDelayMs: 0, maxRetryDelayMs: 0 },
+            errorRetry: { maxNumRetry: 6, retryDelayMs: 1000, maxRetryDelayMs: 4000, shouldRetry: waitForDownload },
+          },
+        };
+        const hls = new Hls({ startPosition: position || 0, maxBufferLength: 30, backBufferLength: 60, fragLoadPolicy });
         state.hls = hls;
         hls.on(Hls.Events.ERROR, (_, d) => {
           if (!d.fatal || state.hls !== hls) return;

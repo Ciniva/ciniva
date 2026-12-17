@@ -14,7 +14,7 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::UNIX_EPOCH,
+    time::{Duration, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, RwLock};
 
@@ -97,6 +97,11 @@ impl Ctx {
         })
     }
 
+    /// The library stream of a file as the server reads it itself; it waits for data still downloading.
+    pub fn stream_url(&self, file_id: i64) -> String {
+        format!("http://127.0.0.1:{}/api/files/{file_id}/stream?token={}", self.cfg.port, self.internal_token)
+    }
+
     /// Send an event to every connected client (`/api/events`); nobody listening is fine.
     pub fn emit(&self, kind: &str, data: serde_json::Value) {
         let _ = self.events.send((kind.to_string(), data));
@@ -124,12 +129,13 @@ fn walk(dirs: &[PathBuf]) -> Vec<(PathBuf, i64, i64)> {
         for entry in walkdir::WalkDir::new(dir).follow_links(true).into_iter().filter_map(|e| e.ok()) {
             let path = entry.path();
             let hidden = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with('.'));
-            if !entry.file_type().is_file() || hidden || !parser::is_video(path) {
+            let listed = crate::partial::library_path(path);
+            if !entry.file_type().is_file() || hidden || !parser::is_video(&listed) {
                 continue;
             }
             let Ok(meta) = entry.metadata() else { continue };
             let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs() as i64).unwrap_or(0);
-            out.push((path.to_path_buf(), meta.len() as i64, mtime));
+            out.push((listed, meta.len() as i64, mtime));
         }
     }
     out
@@ -387,6 +393,10 @@ async fn scan_inner(ctx: &Arc<Ctx>, scope: Option<Vec<PathBuf>>) -> Result<ScanR
         let kind = if parser::is_extra(path) || is_disc_extra(path) { "extra" } else { "pending" };
         match existing.get(&key) {
             None => {
+                let size = match ctx.partial.size(path).await {
+                    Some(final_size) => final_size as i64,
+                    None => *size,
+                };
                 let id = sqlx::query("INSERT INTO files (path, size, mtime, guess, kind) VALUES (?, ?, ?, ?, ?)")
                     .bind(&key).bind(size).bind(mtime).bind(&guess_json).bind(kind)
                     .execute(&mut *tx).await?
@@ -426,13 +436,8 @@ async fn scan_inner(ctx: &Arc<Ctx>, scope: Option<Vec<PathBuf>>) -> Result<ScanR
         .for_each_concurrent(4, |(id, path)| {
             let probed = probed.clone();
             async move {
-                match probe::probe(&ctx.cfg.ffprobe, std::path::Path::new(&path)).await {
-                    Ok(info) => {
-                        let _ = sqlx::query("UPDATE files SET probe = ?, duration = ? WHERE id = ?")
-                            .bind(Json(&info)).bind(info.duration).bind(id)
-                            .execute(&ctx.db).await;
-                    }
-                    Err(e) => tracing::warn!(path, "probe failed: {e:#}"),
+                if let Err(e) = probe_file(ctx, id, std::path::Path::new(&path)).await {
+                    tracing::warn!(path, "probe failed: {e:#}");
                 }
                 let n = probed.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
                 if n % 10 == 0 || n == total {
@@ -481,6 +486,26 @@ async fn scan_inner(ctx: &Arc<Ctx>, scope: Option<Vec<PathBuf>>) -> Result<ScanR
     .await?;
     tracing::info!(?report, "scan finished");
     Ok(report)
+}
+
+/// Probe a file and store what was found. A downloading file is read through its library stream, so ffprobe waits for
+/// missing data instead of reading holes; it is only tried once its start is on disk, and re-probed when it finishes.
+pub async fn probe_file(ctx: &Arc<Ctx>, id: i64, path: &std::path::Path) -> Result<Option<probe::MediaInfo>> {
+    let info = if ctx.partial.contains(path).await {
+        if !ctx.partial.head_ready(path, crate::partial::PROBE_HEAD).await {
+            return Ok(None);
+        }
+        let extra = ["-rw_timeout".to_string(), "10000000".to_string()];
+        let url = ctx.stream_url(id);
+        match tokio::time::timeout(Duration::from_secs(30), probe::probe_input(&ctx.cfg.ffprobe, &extra, url.as_ref())).await {
+            Ok(r) => r?,
+            Err(_) => anyhow::bail!("timed out reading the downloaded part"),
+        }
+    } else {
+        probe::probe(&ctx.cfg.ffprobe, path).await?
+    };
+    sqlx::query("UPDATE files SET probe = ?, duration = ? WHERE id = ?").bind(Json(&info)).bind(info.duration).bind(id).execute(&ctx.db).await?;
+    Ok(Some(info))
 }
 
 async fn match_file(ctx: &Ctx, id: i64, path: &str, guess: &str, duration: Option<f64>) -> Result<bool> {
