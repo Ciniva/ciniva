@@ -55,6 +55,7 @@ pub fn router(ctx: Shared) -> Router {
         .route("/search", get(search))
         .route("/unmatched", get(unmatched))
         .route("/tmdb/search", get(tmdb_search))
+        .route("/files", get(files))
         .route("/files/{id}", get(file))
         .route("/files/{id}/match", post(match_file))
         .route("/files/{id}/stream", get(stream))
@@ -541,6 +542,42 @@ async fn search(State(ctx): State<Shared>, Extension(who): Extension<Identity>, 
         .fetch_all(&ctx.db)
         .await?;
     Ok(Json(SearchResults { movies, shows }))
+}
+
+#[derive(Serialize, FromRow)]
+struct LibraryFile {
+    id: i64,
+    path: String,
+    size: i64,
+    duration: Option<f64>,
+    /// pending, unmatched, movie, episode or extra.
+    kind: String,
+    guess: SqlJson<serde_json::Value>,
+    match_note: Option<String>,
+    /// Matched by hand (kept across rescans).
+    manual: bool,
+    movie: Option<SqlJson<serde_json::Value>>,
+    episodes: SqlJson<Vec<serde_json::Value>>,
+}
+
+/// Every file on disk and what it is matched to, so a wrong match can be found and fixed.
+async fn files(State(ctx): State<Shared>) -> ApiResult<Vec<LibraryFile>> {
+    Ok(Json(
+        sqlx::query_as(
+            "SELECT f.id, f.path, f.size, f.duration, f.kind, f.guess, f.match_note,
+                EXISTS (SELECT 1 FROM manual_matches mm WHERE mm.path = f.path) manual,
+                CASE WHEN m.id IS NOT NULL THEN json_object('id', m.id, 'tmdb_id', m.tmdb_id, 'title', m.title, 'year', m.year,
+                    'poster_path', m.poster_path) END movie,
+                COALESCE((SELECT json_group_array(json_object('show_id', s.id, 'tmdb_id', s.tmdb_id, 'show', s.title, 'year', s.year,
+                    'season', e.season_number, 'episode', e.episode_number, 'title', e.title, 'poster_path', s.poster_path))
+                    FROM file_episodes fe JOIN episodes e ON e.id = fe.episode_id JOIN shows s ON s.id = e.show_id
+                    WHERE fe.file_id = f.id ORDER BY e.season_number, e.episode_number), '[]') episodes
+             FROM files f LEFT JOIN movies m ON m.id = f.movie_id
+             ORDER BY f.path",
+        )
+        .fetch_all(&ctx.db)
+        .await?,
+    ))
 }
 
 #[derive(Serialize, FromRow)]

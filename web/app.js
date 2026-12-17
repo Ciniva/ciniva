@@ -19,7 +19,7 @@ const nav = h('header.nav',
   ),
   h('div.nav-right',
     h('label.search-box', icon('search'), search),
-    h('a.nav-icon', { href: '#/fix', title: 'Fix matches', 'data-route': 'fix' }, icon('wrench'), fixBadge),
+    h('a.nav-icon', { href: '#/fix', title: 'Files and matches', 'data-route': 'fix' }, icon('wrench'), fixBadge),
     h('a.nav-icon', { href: '#/settings', title: 'Settings', 'data-route': 'settings' }, icon('gear')),
   ),
 );

@@ -9,16 +9,34 @@ function guessText(g) {
   return `Show · ${g.show}${g.season != null ? ` · S${g.season}` : ''}${ep ? ` ${ep}` : ''}`;
 }
 
+function matchText(f) {
+  if (f.movie) return `Movie · ${f.movie.title}${f.movie.year ? ` (${f.movie.year})` : ''}`;
+  if (f.episodes?.length) {
+    const e = f.episodes;
+    const eps = e.map((x) => `S${String(x.season).padStart(2, '0')}E${String(x.episode).padStart(2, '0')}`).join(', ');
+    return `${e[0].show} · ${eps}${e.length === 1 && e[0].title ? ` — ${e[0].title}` : ''}`;
+  }
+  return null;
+}
+
 function hintFrom(files) {
-  const g = files.find((f) => f.guess)?.guess;
+  const f = files[0] || {};
+  if (f.movie) return { kind: 'movie', query: f.movie.title, year: f.movie.year };
+  if (f.episodes?.length) return { kind: 'episode', query: f.episodes[0].show, year: f.episodes[0].year };
+  const g = files.find((x) => x.guess)?.guess;
   if (!g) return { kind: 'movie', query: '' };
   return g.kind === 'movie'
     ? { kind: 'movie', query: g.title, year: g.year }
     : { kind: 'episode', query: g.show, year: g.year };
 }
 
+const NEEDS_MATCH = new Set(['unmatched', 'pending']);
+
 export async function fixView(el, refreshStatus) {
-  const files = await api('/unmatched');
+  const all = await api('/files');
+  const params = new URLSearchParams(location.hash.split('?')[1] || '');
+  let tab = params.get('tab') === 'all' ? 'all' : 'fix';
+  let query = '';
   const selected = new Set();
   const matchBtn = h('button.btn.primary', { disabled: true }, icon('wrench'), ' Match selected');
   const update = () => {
@@ -27,30 +45,55 @@ export async function fixView(el, refreshStatus) {
   };
   const done = () => { refreshStatus?.(); window.dispatchEvent(new HashChangeEvent('hashchange')); };
   matchBtn.addEventListener('click', () => {
-    const picked = files.filter((f) => selected.has(f.id));
+    const picked = all.filter((f) => selected.has(f.id));
     matchDialog(picked, hintFrom(picked), done);
   });
 
+  const needs = all.filter((f) => NEEDS_MATCH.has(f.kind));
+  const tabs = h('div.segmented');
+  const search = h('input', { type: 'search', placeholder: 'Filter by file, title or show', 'aria-label': 'Filter files' });
+  const lead = h('p.muted.lead');
+  const list = h('div');
+  const renderTabs = () => tabs.replaceChildren(
+    h('button' + (tab === 'fix' ? '.active' : ''), { onclick: () => { tab = 'fix'; render(); } }, `Needs a match (${needs.length})`),
+    h('button' + (tab === 'all' ? '.active' : ''), { onclick: () => { tab = 'all'; render(); } }, `All files (${all.length})`),
+  );
+  search.addEventListener('input', () => { query = search.value.trim().toLowerCase(); render(); });
+
   append(el, h('div.page-head',
-    h('h1', 'Fix matches'), h('span.count', files.length), h('div.spacer'),
+    h('h1', 'Files'), h('div.spacer'),
     h('button.btn', { onclick: async () => { await api('/scan', { method: 'POST' }); toast('Scan started'); } }, icon('refresh'), ' Rescan'),
     matchBtn,
-  ));
-  if (!files.length) {
-    append(el, h('div.empty', h('h2', 'Everything is matched'), h('p', 'Files the scanner can’t identify will show up here.')));
-    return;
-  }
-  append(el, h('p.muted.lead', 'These files couldn’t be matched to TMDB automatically. Select files from the same movie or show and match them together; your choice is remembered across rescans.'));
+  ), h('div.files-tools', tabs, search), lead, list);
 
-  const groups = new Map();
-  for (const f of files) {
-    const d = dirName(f.path);
-    if (!groups.has(d)) groups.set(d, []);
-    groups.get(d).push(f);
+  function render() {
+    renderTabs();
+    selected.clear();
+    update();
+    lead.textContent = tab === 'fix'
+      ? 'These files couldn’t be matched to TMDB automatically. Select files from the same movie or show and match them together; your choice is remembered across rescans.'
+      : 'Every file on disk and what it is matched to. Fix a wrong match for a single file, a selection or a whole folder; your choice is remembered across rescans.';
+    const shown = (tab === 'fix' ? needs : all).filter((f) => !query
+      || f.path.toLowerCase().includes(query)
+      || (matchText(f) || '').toLowerCase().includes(query));
+    if (!shown.length) {
+      list.replaceChildren(tab === 'fix' && !query
+        ? h('div.empty', h('h2', 'Everything is matched'), h('p', 'Files the scanner can’t identify will show up here.'))
+        : h('div.empty', h('p', 'No files match that filter.')));
+      return;
+    }
+    const groups = new Map();
+    for (const f of shown) {
+      const d = dirName(f.path);
+      if (!groups.has(d)) groups.set(d, []);
+      groups.get(d).push(f);
+    }
+    list.replaceChildren(...[...groups].map(([dir, files]) => group(dir, files)));
   }
-  for (const [dir, list] of groups) {
+
+  function group(dir, files) {
     const boxes = [];
-    const all = h('input', {
+    const allBox = h('input', {
       type: 'checkbox',
       'aria-label': 'Select folder',
       onchange: (e) => {
@@ -61,25 +104,29 @@ export async function fixView(el, refreshStatus) {
         update();
       },
     });
-    append(el, h('section.fix-group',
-      h('div.fix-head', h('label', all, h('span.fix-dir', dir.replace(/^\/media\//, '') || '/')), h('span.count', list.length), h('div.spacer'),
-        h('button.btn.small', { onclick: () => matchDialog(list, hintFrom(list), done) }, 'Match folder')),
-      list.map((f) => {
+    return h('section.fix-group',
+      h('div.fix-head', h('label', allBox, h('span.fix-dir', dir.replace(/^\/media\//, '') || '/')), h('span.count', files.length), h('div.spacer'),
+        h('button.btn.small', { onclick: () => matchDialog(files, hintFrom(files), done) }, 'Match folder')),
+      files.map((f) => {
         const box = h('input', {
           type: 'checkbox',
           'aria-label': 'Select file',
           onchange: (e) => { e.target.checked ? selected.add(f.id) : selected.delete(f.id); update(); },
         });
         boxes.push([box, f]);
+        const matched = matchText(f);
+        const what = f.kind === 'extra' ? 'Extra (not shown in the library)' : matched || guessText(f.guess);
         return h('div.fix-row',
-          h('label.fix-file', box, h('span', fileName(f.path))),
-          h('div.fix-guess', guessText(f.guess)),
+          h('label.fix-file', box, h('span', { title: f.path }, fileName(f.path))),
+          h('div.fix-guess' + (matched ? '.matched' : ''), what, f.manual ? h('span.badge', 'manual') : null),
           h('div.fix-note', [f.match_note, duration(f.duration), bytes(f.size)].filter(Boolean).join(' · ')),
-          h('button.btn.small.ghost', { onclick: () => matchDialog([f], hintFrom([f]), done) }, 'Match'),
+          h('button.btn.small.ghost', { onclick: () => matchDialog([f], hintFrom([f]), done) }, matched ? 'Fix match' : 'Match'),
         );
       }),
-    ));
+    );
   }
+
+  render();
 }
 
 export function matchDialog(files, hint = {}, onDone) {
@@ -97,8 +144,9 @@ export function matchDialog(files, hint = {}, onDone) {
 
   const rows = files.map((f, i) => {
     const g = f.guess?.kind === 'episode' ? f.guess : null;
-    const season = h('input.num', { type: 'number', min: 0, value: g?.season ?? hint.season ?? 1, 'aria-label': 'Season' });
-    const episode = h('input.num', { type: 'number', min: 0, value: g?.episodes?.[0] ?? hint.episode ?? i + 1, 'aria-label': 'Episode' });
+    const m = f.episodes?.[0];
+    const season = h('input.num', { type: 'number', min: 0, value: m?.season ?? g?.season ?? hint.season ?? 1, 'aria-label': 'Season' });
+    const episode = h('input.num', { type: 'number', min: 0, value: m?.episode ?? g?.episodes?.[0] ?? hint.episode ?? i + 1, 'aria-label': 'Episode' });
     return { f, season, episode };
   });
   const startSeason = h('input.num', { type: 'number', min: 0, value: rows[0]?.season.value || 1, 'aria-label': 'Start season' });

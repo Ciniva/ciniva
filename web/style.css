@@ -205,6 +205,10 @@ td.codecs { white-space: normal; color: var(--muted); font-size: 13px; }
 .fix-file { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .fix-file span, span.fix-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fix-guess { color: #cfd4de; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.fix-guess.matched { color: var(--text); }
+.fix-guess .badge { margin-left: 8px; padding: 1px 7px; border-radius: 6px; background: var(--surface-2); color: var(--muted); font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.files-tools { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
+.files-tools input[type=search] { flex: 1; min-width: 220px; max-width: 420px; }
 .fix-note { color: var(--muted); font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 input[type=checkbox] { accent-color: var(--accent); width: 16px; height: 16px; flex: none; }
 

@@ -565,6 +565,8 @@ export async function openPlayer({ fileId, title, subtitle, startAt, next, reuse
     upNext.classList.add('show');
     clearInterval(upNextTimer);
     upNextTimer = setInterval(() => {
+      // Paused by the viewer: hold the countdown (after the last frame the video is paused too, but ended).
+      if (video.paused && !video.ended) return;
       left -= 1;
       counter.textContent = String(left);
       if (left <= 0) go();
