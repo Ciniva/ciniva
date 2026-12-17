@@ -63,9 +63,15 @@ pub struct Store {
     items: RwLock<HashMap<PathBuf, Partial>>,
     wanted: std::sync::Mutex<HashMap<PathBuf, Instant>>,
     heard: std::sync::Mutex<HashMap<String, Instant>>,
+    reported: std::sync::atomic::AtomicBool,
 }
 
 impl Store {
+    /// Whether any plugin has sent a download report since the server started.
+    pub fn has_report(&self) -> bool {
+        self.reported.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The plugin reported or sent its heartbeat.
     pub fn heard(&self, plugin: &str) {
         self.heard.lock().unwrap().insert(plugin.to_string(), Instant::now());
@@ -172,6 +178,7 @@ async fn report(State(ctx): State<Shared>, Extension(id): Extension<Identity>, J
         }
     }
     ctx.partial.heard(&b.plugin);
+    ctx.partial.reported.store(true, std::sync::atomic::Ordering::Relaxed);
     let (new, finished): (Vec<PathBuf>, Vec<PathBuf>) = {
         let mut items = ctx.partial.items.write().await;
         let before: Vec<PathBuf> = items.iter().filter(|(_, p)| p.plugin == b.plugin).map(|(k, _)| k.clone()).collect();

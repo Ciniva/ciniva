@@ -2,6 +2,9 @@ use ciniva::{api, config::Config, library};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
 use std::{str::FromStr, time::Duration};
 
+/// How long the first scan waits for plugins to report which files are still downloading.
+const FIRST_REPORT_WAIT: Duration = Duration::from_secs(20);
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -38,6 +41,13 @@ async fn main() -> anyhow::Result<()> {
     }
     let scanner = ctx.clone();
     tokio::spawn(async move {
+        // Until a plugin reports its downloads, they look finished: the first scan would read and cache their holes.
+        if scanner.cfg.plugin_secret.is_some() || scanner.cfg.token.is_some() {
+            let deadline = tokio::time::Instant::now() + FIRST_REPORT_WAIT;
+            while !scanner.partial.has_report() && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
         let mut tick = tokio::time::interval(Duration::from_secs(scanner.cfg.scan_interval_mins.max(1) * 60));
         loop {
             tick.tick().await;
