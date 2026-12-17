@@ -31,6 +31,9 @@ const FRESH_FOR: Duration = Duration::from_secs(60);
 /// A plugin not heard from at all (no report, no heartbeat) for this long is gone, and so are its downloads.
 const FORGET_AFTER: Duration = Duration::from_secs(6 * 3600);
 const CHUNK: u64 = 512 * 1024;
+/// Cache-Control of the library stream. Never `no-store` or `no-cache`: AVFoundation (Safari, Apple apps) then can't
+/// keep what it buffered and stalls a few seconds into large MP4s whose index sits at the end of the file.
+pub const STREAM_CACHE: &str = "private, max-age=0";
 /// How long reported data may still read as zeros: a torrent client can mark a piece complete while it sits in its
 /// write cache.
 const ZERO_GRACE: Duration = Duration::from_secs(10);
@@ -340,7 +343,7 @@ pub async fn serve(ctx: &Shared, path: &Path, mime: &'static str, headers: &Head
             let h = resp.headers_mut();
             h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
             h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            h.insert(header::CACHE_CONTROL, HeaderValue::from_static(STREAM_CACHE));
             h.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start + 1));
             if range.is_some() {
                 h.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")).unwrap());
