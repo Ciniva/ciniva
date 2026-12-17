@@ -1,4 +1,5 @@
-use crate::{library::{self, Ctx}, probe::MediaInfo};
+use crate::{auth::Identity, library::{self, Ctx}, probe::MediaInfo};
+use axum::Extension;
 use axum::{
     body::Body,
     extract::{Path, Query, Request, State},
@@ -193,10 +194,28 @@ struct MovieCard {
     progress: Progress,
 }
 
-const MOVIE_CARD: &str = "SELECT m.id, m.title, m.year, m.poster_path, m.backdrop_path, m.rating, m.added_at,
+/// The `progress` rows of one user, as a table to join. `uid` is a database id, never client text.
+fn progress_of(uid: i64) -> String {
+    format!("(SELECT * FROM progress WHERE user_id = {uid})")
+}
+
+/// Whose progress a request reads and writes: the signed-in user; the service key has none.
+fn uid(id: &Identity) -> i64 {
+    match id {
+        Identity::User(u) => u.id,
+        Identity::Service => 0,
+    }
+}
+
+fn movie_card(uid: i64) -> String {
+    format!(
+        "SELECT m.id, m.title, m.year, m.poster_path, m.backdrop_path, m.rating, m.added_at,
     p.position_ms, p.duration_ms, p.watched
     FROM movies m
-    LEFT JOIN progress p ON p.file_id = (SELECT MIN(f.id) FROM files f WHERE f.movie_id = m.id)";
+    LEFT JOIN {} p ON p.file_id = (SELECT MIN(f.id) FROM files f WHERE f.movie_id = m.id)",
+        progress_of(uid)
+    )
+}
 
 #[derive(Serialize, FromRow)]
 struct ShowCard {
@@ -211,7 +230,9 @@ struct ShowCard {
     last_added: Option<String>,
 }
 
-const SHOW_CARD: &str = "SELECT s.id, s.title, s.year, s.poster_path, s.backdrop_path, s.rating,
+fn show_card(uid: i64) -> String {
+    format!(
+        "SELECT s.id, s.title, s.year, s.poster_path, s.backdrop_path, s.rating,
     COUNT(DISTINCT e.id) episodes,
     COUNT(DISTINCT CASE WHEN p.watched = 1 THEN e.id END) watched_episodes,
     MAX(f.added_at) last_added
@@ -219,7 +240,10 @@ const SHOW_CARD: &str = "SELECT s.id, s.title, s.year, s.poster_path, s.backdrop
     JOIN episodes e ON e.show_id = s.id
     JOIN file_episodes fe ON fe.episode_id = e.id
     JOIN files f ON f.id = fe.file_id
-    LEFT JOIN progress p ON p.file_id = f.id";
+    LEFT JOIN {} p ON p.file_id = f.id",
+        progress_of(uid)
+    )
+}
 
 #[derive(Deserialize)]
 struct ListQuery {
@@ -239,13 +263,13 @@ fn order(sort: Option<&str>, kind: &str) -> &'static str {
     }
 }
 
-async fn movies(State(ctx): State<Shared>, Query(q): Query<ListQuery>) -> ApiResult<Vec<MovieCard>> {
-    let sql = format!("{MOVIE_CARD}{}", order(q.sort.as_deref(), "movie"));
+async fn movies(State(ctx): State<Shared>, Extension(id): Extension<Identity>, Query(q): Query<ListQuery>) -> ApiResult<Vec<MovieCard>> {
+    let sql = format!("{}{}", movie_card(uid(&id)), order(q.sort.as_deref(), "movie"));
     Ok(Json(sqlx::query_as(&sql).fetch_all(&ctx.db).await?))
 }
 
-async fn shows(State(ctx): State<Shared>, Query(q): Query<ListQuery>) -> ApiResult<Vec<ShowCard>> {
-    let sql = format!("{SHOW_CARD} GROUP BY s.id{}", order(q.sort.as_deref(), "show"));
+async fn shows(State(ctx): State<Shared>, Extension(id): Extension<Identity>, Query(q): Query<ListQuery>) -> ApiResult<Vec<ShowCard>> {
+    let sql = format!("{} GROUP BY s.id{}", show_card(uid(&id)), order(q.sort.as_deref(), "show"));
     Ok(Json(sqlx::query_as(&sql).fetch_all(&ctx.db).await?))
 }
 
@@ -264,9 +288,14 @@ struct FileView {
     progress: Progress,
 }
 
-const FILE_VIEW: &str = "SELECT f.id, f.path, f.size, f.duration, f.probe, f.added_at, f.credits_start, f.credits_source,
+fn file_view(uid: i64) -> String {
+    format!(
+        "SELECT f.id, f.path, f.size, f.duration, f.probe, f.added_at, f.credits_start, f.credits_source,
     p.position_ms, p.duration_ms, p.watched
-    FROM files f LEFT JOIN progress p ON p.file_id = f.id";
+    FROM files f LEFT JOIN {} p ON p.file_id = f.id",
+        progress_of(uid)
+    )
+}
 
 #[derive(Serialize, FromRow)]
 struct MovieView {
@@ -289,9 +318,9 @@ struct MovieView {
     files: Vec<FileView>,
 }
 
-async fn movie(State(ctx): State<Shared>, Path(id): Path<i64>) -> ApiResult<MovieView> {
+async fn movie(State(ctx): State<Shared>, Extension(who): Extension<Identity>, Path(id): Path<i64>) -> ApiResult<MovieView> {
     let mut m: MovieView = sqlx::query_as("SELECT * FROM movies WHERE id = ?").bind(id).fetch_one(&ctx.db).await?;
-    m.files = sqlx::query_as(&format!("{FILE_VIEW} WHERE f.movie_id = ? ORDER BY f.size DESC"))
+    m.files = sqlx::query_as(&format!("{} WHERE f.movie_id = ? ORDER BY f.size DESC", file_view(uid(&who))))
         .bind(id)
         .fetch_all(&ctx.db)
         .await?;
@@ -329,20 +358,21 @@ struct SeasonCard {
     watched: i64,
 }
 
-async fn show(State(ctx): State<Shared>, Path(id): Path<i64>) -> ApiResult<ShowView> {
+async fn show(State(ctx): State<Shared>, Extension(who): Extension<Identity>, Path(id): Path<i64>) -> ApiResult<ShowView> {
     let mut s: ShowView = sqlx::query_as("SELECT * FROM shows WHERE id = ?").bind(id).fetch_one(&ctx.db).await?;
-    s.seasons = sqlx::query_as(
+    s.seasons = sqlx::query_as(&format!(
         "SELECT se.season_number, se.name, se.poster_path, se.air_date, se.episode_count,
             COUNT(DISTINCT fe.episode_id) available,
             COUNT(DISTINCT CASE WHEN p.watched = 1 THEN e.id END) watched
          FROM seasons se
          JOIN episodes e ON e.show_id = se.show_id AND e.season_number = se.season_number
          LEFT JOIN file_episodes fe ON fe.episode_id = e.id
-         LEFT JOIN progress p ON p.file_id = fe.file_id
+         LEFT JOIN {} p ON p.file_id = fe.file_id
          WHERE se.show_id = ?
          GROUP BY se.id HAVING available > 0
          ORDER BY se.season_number = 0, se.season_number",
-    )
+        progress_of(uid(&who))
+    ))
     .bind(id)
     .fetch_all(&ctx.db)
     .await?;
@@ -364,7 +394,8 @@ struct EpisodeView {
     files: Vec<FileView>,
 }
 
-async fn season(State(ctx): State<Shared>, Path((id, season)): Path<(i64, i64)>) -> ApiResult<Vec<EpisodeView>> {
+async fn season(State(ctx): State<Shared>, Extension(who): Extension<Identity>, Path((id, season)): Path<(i64, i64)>) -> ApiResult<Vec<EpisodeView>> {
+    let file_sql = format!("{} WHERE f.id = ?", file_view(uid(&who)));
     let mut episodes: Vec<EpisodeView> = sqlx::query_as(
         "SELECT id, season_number, episode_number, title, overview, still_path, air_date, runtime, rating
          FROM episodes WHERE show_id = ? AND season_number = ? ORDER BY episode_number",
@@ -387,7 +418,7 @@ async fn season(State(ctx): State<Shared>, Path((id, season)): Path<(i64, i64)>)
     }
     for e in &mut episodes {
         for fid in by_episode.get(&e.id).into_iter().flatten() {
-            if let Some(f) = sqlx::query_as::<_, FileView>(&format!("{FILE_VIEW} WHERE f.id = ?")).bind(fid).fetch_optional(&ctx.db).await? {
+            if let Some(f) = sqlx::query_as::<_, FileView>(&file_sql).bind(fid).fetch_optional(&ctx.db).await? {
                 e.files.push(f);
             }
         }
@@ -413,10 +444,12 @@ struct ContinueItem {
 }
 
 /// For each show, the first unwatched episode in the library after the most recently finished one.
-const UP_NEXT: &str = "WITH last AS (
+fn up_next(uid: i64) -> String {
+    let progress = progress_of(uid);
+    format!("WITH last AS (
         SELECT e.show_id, e.season_number sn, e.episode_number en, p.updated_at,
             ROW_NUMBER() OVER (PARTITION BY e.show_id ORDER BY p.updated_at DESC, e.season_number DESC, e.episode_number DESC) rn
-        FROM progress p
+        FROM {progress} p
         JOIN file_episodes fe ON fe.file_id = p.file_id
         JOIN episodes e ON e.id = fe.episode_id
         WHERE p.watched = 1 AND e.season_number > 0
@@ -430,7 +463,7 @@ const UP_NEXT: &str = "WITH last AS (
     JOIN episodes e ON e.id = (
         SELECT e2.id FROM episodes e2
         JOIN file_episodes fe2 ON fe2.episode_id = e2.id
-        LEFT JOIN progress p2 ON p2.file_id = fe2.file_id
+        LEFT JOIN {progress} p2 ON p2.file_id = fe2.file_id
         WHERE e2.show_id = last.show_id AND e2.season_number > 0
           AND (e2.season_number > last.sn OR (e2.season_number = last.sn AND e2.episode_number > last.en))
         GROUP BY e2.id
@@ -442,7 +475,8 @@ const UP_NEXT: &str = "WITH last AS (
     WHERE last.rn = 1
     GROUP BY s.id
     ORDER BY last.updated_at DESC
-    LIMIT 20";
+    LIMIT 20")
+}
 
 #[derive(Serialize)]
 struct Home {
@@ -451,15 +485,16 @@ struct Home {
     recent_shows: Vec<ShowCard>,
 }
 
-async fn home(State(ctx): State<Shared>) -> ApiResult<Home> {
-    let partial: Vec<ContinueItem> = sqlx::query_as(
+async fn home(State(ctx): State<Shared>, Extension(who): Extension<Identity>) -> ApiResult<Home> {
+    let uid = uid(&who);
+    let partial: Vec<ContinueItem> = sqlx::query_as(&format!(
         "SELECT p.file_id, p.position_ms, p.duration_ms, p.updated_at,
             m.id movie_id, s.id show_id,
             COALESCE(m.title, s.title) title,
             CASE WHEN e.id IS NOT NULL THEN 'S' || e.season_number || ' · E' || e.episode_number || COALESCE(' — ' || e.title, '') END subtitle,
             COALESCE(e.still_path, m.backdrop_path, s.backdrop_path) image_path,
             COALESCE(m.poster_path, s.poster_path) poster_path
-         FROM progress p
+         FROM {} p
          JOIN files f ON f.id = p.file_id
          LEFT JOIN movies m ON m.id = f.movie_id
          LEFT JOIN file_episodes fe ON fe.file_id = f.id
@@ -468,17 +503,18 @@ async fn home(State(ctx): State<Shared>) -> ApiResult<Home> {
          WHERE p.watched = 0 AND p.position_ms > 30000 AND (m.id IS NOT NULL OR s.id IS NOT NULL)
          GROUP BY p.file_id
          ORDER BY p.updated_at DESC LIMIT 20",
-    )
+        progress_of(uid)
+    ))
     .fetch_all(&ctx.db)
     .await?;
-    let up_next: Vec<ContinueItem> = sqlx::query_as(UP_NEXT).fetch_all(&ctx.db).await?;
+    let up_next: Vec<ContinueItem> = sqlx::query_as(&up_next(uid)).fetch_all(&ctx.db).await?;
     // One entry per show: an episode in progress wins over the next one.
     let busy: std::collections::HashSet<i64> = partial.iter().filter_map(|c| c.show_id).collect();
     let mut continue_watching: Vec<ContinueItem> = partial.into_iter().chain(up_next.into_iter().filter(|c| c.show_id.is_none_or(|s| !busy.contains(&s)))).collect();
     continue_watching.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
     continue_watching.truncate(20);
-    let recent_movies = sqlx::query_as(&format!("{MOVIE_CARD} ORDER BY m.added_at DESC LIMIT 20")).fetch_all(&ctx.db).await?;
-    let recent_shows = sqlx::query_as(&format!("{SHOW_CARD} GROUP BY s.id ORDER BY last_added DESC LIMIT 20")).fetch_all(&ctx.db).await?;
+    let recent_movies = sqlx::query_as(&format!("{} ORDER BY m.added_at DESC LIMIT 20", movie_card(uid))).fetch_all(&ctx.db).await?;
+    let recent_shows = sqlx::query_as(&format!("{} GROUP BY s.id ORDER BY last_added DESC LIMIT 20", show_card(uid))).fetch_all(&ctx.db).await?;
     Ok(Json(Home { continue_watching, recent_movies, recent_shows }))
 }
 
@@ -493,13 +529,14 @@ struct SearchResults {
     shows: Vec<ShowCard>,
 }
 
-async fn search(State(ctx): State<Shared>, Query(q): Query<SearchQuery>) -> ApiResult<SearchResults> {
+async fn search(State(ctx): State<Shared>, Extension(who): Extension<Identity>, Query(q): Query<SearchQuery>) -> ApiResult<SearchResults> {
+    let uid = uid(&who);
     let like = format!("%{}%", q.q.trim());
-    let movies = sqlx::query_as(&format!("{MOVIE_CARD} WHERE m.title LIKE ?1 OR m.original_title LIKE ?1 ORDER BY m.rating DESC LIMIT 40"))
+    let movies = sqlx::query_as(&format!("{} WHERE m.title LIKE ?1 OR m.original_title LIKE ?1 ORDER BY m.rating DESC LIMIT 40", movie_card(uid)))
         .bind(&like)
         .fetch_all(&ctx.db)
         .await?;
-    let shows = sqlx::query_as(&format!("{SHOW_CARD} WHERE s.title LIKE ?1 OR s.original_title LIKE ?1 GROUP BY s.id ORDER BY s.rating DESC LIMIT 40"))
+    let shows = sqlx::query_as(&format!("{} WHERE s.title LIKE ?1 OR s.original_title LIKE ?1 GROUP BY s.id ORDER BY s.rating DESC LIMIT 40", show_card(uid)))
         .bind(&like)
         .fetch_all(&ctx.db)
         .await?;
@@ -547,7 +584,7 @@ async fn tmdb_search(State(ctx): State<Shared>, Query(q): Query<TmdbSearchQuery>
 
 /// A file not probed yet (one still downloading whose start just arrived, or one added since the last scan) is probed
 /// now, so it can be played without waiting for the next scan.
-async fn file(State(ctx): State<Shared>, Path(id): Path<i64>) -> ApiResult<FileView> {
+async fn file(State(ctx): State<Shared>, Extension(who): Extension<Identity>, Path(id): Path<i64>) -> ApiResult<FileView> {
     let unprobed: Option<(String,)> =
         sqlx::query_as("SELECT path FROM files WHERE id = ? AND probe IS NULL AND kind != 'extra'").bind(id).fetch_optional(&ctx.db).await?;
     if let Some((path,)) = unprobed {
@@ -555,7 +592,7 @@ async fn file(State(ctx): State<Shared>, Path(id): Path<i64>) -> ApiResult<FileV
             tracing::debug!(path, "probe on open failed: {e:#}");
         }
     }
-    Ok(Json(sqlx::query_as(&format!("{FILE_VIEW} WHERE f.id = ?")).bind(id).fetch_one(&ctx.db).await?))
+    Ok(Json(sqlx::query_as(&format!("{} WHERE f.id = ?", file_view(uid(&who)))).bind(id).fetch_one(&ctx.db).await?))
 }
 
 #[derive(Deserialize)]
@@ -629,14 +666,24 @@ struct ProgressBody {
     duration_ms: i64,
 }
 
-async fn progress(State(ctx): State<Shared>, Path(id): Path<i64>, Json(b): Json<ProgressBody>) -> Result<StatusCode, ApiError> {
+/// The user progress is saved for; the service key has no watch history of its own.
+fn progress_owner(id: &Identity) -> Result<i64, ApiError> {
+    match id {
+        Identity::User(u) => Ok(u.id),
+        Identity::Service => Err(ApiError(StatusCode::FORBIDDEN, "progress is saved per user; sign in as one".into())),
+    }
+}
+
+async fn progress(State(ctx): State<Shared>, Extension(who): Extension<Identity>, Path(id): Path<i64>, Json(b): Json<ProgressBody>) -> Result<StatusCode, ApiError> {
+    let user = progress_owner(&who)?;
     let credits: Option<(Option<f64>,)> = sqlx::query_as("SELECT credits_start FROM files WHERE id = ?").bind(id).fetch_optional(&ctx.db).await?;
     let watched = is_watched(b.position_ms, b.duration_ms, credits.and_then(|c| c.0));
     sqlx::query(
-        "INSERT INTO progress (file_id, position_ms, duration_ms, watched, updated_at) VALUES (?, ?, ?, ?, datetime('now'))
-         ON CONFLICT (file_id) DO UPDATE SET position_ms = excluded.position_ms, duration_ms = excluded.duration_ms,
+        "INSERT INTO progress (user_id, file_id, position_ms, duration_ms, watched, updated_at) VALUES (?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT (user_id, file_id) DO UPDATE SET position_ms = excluded.position_ms, duration_ms = excluded.duration_ms,
            watched = MAX(progress.watched, excluded.watched), updated_at = excluded.updated_at",
     )
+    .bind(user)
     .bind(id)
     .bind(if watched { 0 } else { b.position_ms })
     .bind(b.duration_ms)
@@ -651,11 +698,13 @@ struct WatchedBody {
     watched: bool,
 }
 
-async fn watched(State(ctx): State<Shared>, Path(id): Path<i64>, Json(b): Json<WatchedBody>) -> Result<StatusCode, ApiError> {
+async fn watched(State(ctx): State<Shared>, Extension(who): Extension<Identity>, Path(id): Path<i64>, Json(b): Json<WatchedBody>) -> Result<StatusCode, ApiError> {
+    let user = progress_owner(&who)?;
     sqlx::query(
-        "INSERT INTO progress (file_id, position_ms, duration_ms, watched, updated_at) VALUES (?, 0, 0, ?, datetime('now'))
-         ON CONFLICT (file_id) DO UPDATE SET watched = excluded.watched, position_ms = 0, updated_at = excluded.updated_at",
+        "INSERT INTO progress (user_id, file_id, position_ms, duration_ms, watched, updated_at) VALUES (?, ?, 0, 0, ?, datetime('now'))
+         ON CONFLICT (user_id, file_id) DO UPDATE SET watched = excluded.watched, position_ms = 0, updated_at = excluded.updated_at",
     )
+    .bind(user)
     .bind(id)
     .bind(b.watched)
     .execute(&ctx.db)
