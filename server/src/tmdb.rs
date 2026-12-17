@@ -326,4 +326,18 @@ impl Tmdb {
     pub async fn season(&self, tv_id: i64, season: i64) -> Result<SeasonDetails> {
         self.get(&format!("/tv/{tv_id}/season/{season}"), &[]).await
     }
+
+    pub async fn tv_alternative_titles(&self, id: i64) -> Result<Vec<String>> {
+        #[derive(Deserialize)]
+        struct Alt {
+            title: String,
+        }
+        #[derive(Deserialize)]
+        struct Alts {
+            #[serde(default)]
+            results: Vec<Alt>,
+        }
+        let alts: Alts = self.get(&format!("/tv/{id}/alternative_titles"), &[]).await?;
+        Ok(alts.results.into_iter().map(|a| a.title).collect())
+    }
 }

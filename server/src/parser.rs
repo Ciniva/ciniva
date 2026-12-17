@@ -234,19 +234,19 @@ pub fn title_variants(primary: &str, path: &Path) -> Vec<String> {
 }
 
 static TITLE_SEASON: Lazy<Regex> = Lazy::new(|| {
-    Regex::new(r"(?i)^(.*\S)\s+(?:(II|III|IV|V|VI|VII|VIII|IX|X)|(\d{1,2})(?:st|nd|rd|th)\s+season|season\s+(\d{1,2}))$").unwrap()
+    Regex::new(r"(?i)^(.*\S)\s+(?:(II|III|IV|V|VI|VII|VIII|IX|X)|(\d{1,2})(?:st|nd|rd|th)\s+season|season\s+(\d{1,2})|tv[ -]?(\d{1,2}))$").unwrap()
 });
 
 fn roman(s: &str) -> Option<u32> {
     ["", "I", "II", "III", "IV", "V", "VI", "VII", "VIII", "IX", "X"].iter().position(|r| r.eq_ignore_ascii_case(s)).map(|p| p as u32)
 }
 
-/// Anime-style season in the title: `Show II`, `Show 2nd Season`, `Show Season 2`.
+/// Anime-style season in the title: `Show II`, `Show 2nd Season`, `Show Season 2`, `Show TV-2`.
 fn split_title_season(show: &str) -> (String, Option<u32>) {
     match TITLE_SEASON.captures(show) {
         Some(c) => {
             let n = c.get(2).and_then(|m| roman(m.as_str()))
-                .or_else(|| c.get(3).or(c.get(4)).and_then(|m| m.as_str().parse().ok()));
+                .or_else(|| c.get(3).or(c.get(4)).or(c.get(5)).and_then(|m| m.as_str().parse().ok()));
             (c[1].trim().to_string(), n)
         }
         None => (show.to_string(), None),
@@ -352,8 +352,9 @@ pub fn parse_batch(paths: &[std::path::PathBuf]) -> Vec<Guess> {
     }
     for group in trailing.values().filter(|g| g.len() >= 2) {
         for (i, show, n) in group {
-            let season = season_from_dirs(&paths[*i]);
-            guesses[*i] = Guess::Episode { show: show.clone(), year: None, season, episodes: vec![*n] };
+            let (show, title_season) = split_title_season(show);
+            let season = title_season.or_else(|| season_from_dirs(&paths[*i]));
+            guesses[*i] = Guess::Episode { show, year: None, season, episodes: vec![*n] };
         }
     }
     for (dir, group) in leading.iter().filter(|(_, g)| g.len() >= 2) {
@@ -536,6 +537,9 @@ mod tests {
             ep("Mushoku Tensei Isekai Ittara Honki Dasu", 2, &[4])
         );
         assert_eq!(p("/a/[Grp] Spy x Family Season 2 - 03.mkv"), ep("Spy x Family", 2, &[3]));
+        let dir = "/d/Kusuriya no Hitorigoto TV-2 [anidb2-18562]/Kusuriya no Hitorigoto TV-2";
+        let batch = parse_batch(&[format!("{dir} 05.mkv").into(), format!("{dir} 06.mkv").into()]);
+        assert_eq!(batch[0], ep("Kusuriya no Hitorigoto", 2, &[5]));
         assert_eq!(p("/m/Rocky.II.1979.mkv"), movie("Rocky II", Some(1979)));
     }
 

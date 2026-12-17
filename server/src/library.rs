@@ -4,7 +4,7 @@ use crate::{
     transcode::{trickplay, Transcoder},
     parser::{self, Guess},
     probe,
-    tmdb::{MovieHit, Scored, TvDetails, TvHit, Tmdb},
+    tmdb::{self, MovieHit, Scored, TvDetails, TvHit, Tmdb},
 };
 use anyhow::Result;
 use futures::StreamExt;
@@ -529,17 +529,37 @@ fn runtime_fit(duration: Option<f64>, runtime_mins: Option<i64>) -> RuntimeFit {
 }
 
 async fn best_tv(tmdb: &Tmdb, variants: &[String], year: Option<i32>) -> Result<Option<Scored<TvHit>>> {
+    let mut misses = Vec::new();
     for v in variants {
-        if let Some(best) = tmdb.search_tv(v, year).await?.into_iter().next().filter(|s| s.score >= TV_MIN) {
-            return Ok(Some(best));
+        let hits = tmdb.search_tv(v, year).await?;
+        if let Some(best) = hits.first().filter(|s| s.score >= TV_MIN) {
+            return Ok(Some(best.clone()));
         }
+        misses.push((v, year, hits));
         if year.is_some() {
-            if let Some(best) = tmdb.search_tv(v, None).await?.into_iter().next().filter(|s| s.score >= TV_MIN) {
-                return Ok(Some(best));
+            let hits = tmdb.search_tv(v, None).await?;
+            if let Some(best) = hits.first().filter(|s| s.score >= TV_MIN) {
+                return Ok(Some(best.clone()));
             }
+            misses.push((v, None, hits));
         }
     }
-    Ok(None)
+    // Romaji and other names TMDB found through a show's alternative titles but doesn't return in the hit.
+    let mut best: Option<Scored<TvHit>> = None;
+    for (v, year, hits) in misses {
+        for h in hits.into_iter().take(3) {
+            let alts = tmdb.tv_alternative_titles(h.hit.id).await?;
+            let titles: Vec<&str> = alts.iter().map(String::as_str).collect();
+            let s = tmdb::score(v, year, &titles, tmdb::year_of(&h.hit.first_air_date), h.hit.popularity);
+            if s >= TV_MIN && best.as_ref().is_none_or(|b| s > b.score) {
+                best = Some(Scored { hit: h.hit, score: s });
+            }
+        }
+        if best.is_some() {
+            break;
+        }
+    }
+    Ok(best)
 }
 
 /// `Shrek 3` style names: the nth released film of the base title's TMDB collection, else an exact `Title N` film.
@@ -621,6 +641,9 @@ pub async fn resolve(tmdb: &Tmdb, guess: &Guess, duration: Option<f64>, path: &s
                 if let Some(found) = episode_by_title(tmdb, &details, path).await? {
                     return Ok(found);
                 }
+                if let Some(found) = episode_by_cour(tmdb, &details, *season, episodes).await? {
+                    return Ok(found);
+                }
             }
             Ok(mapped)
         }
@@ -663,6 +686,43 @@ async fn episode_by_title(tmdb: &Tmdb, details: &TvDetails, path: &std::path::Pa
         }
     }
     Ok(best.map(|(_, s, e)| Resolution::Episodes { tv: details.id, episodes: vec![(s, e)] }))
+}
+
+/// Anime seasons TMDB merged into one long season (`Show TV-2` while TMDB only has Season 1):
+/// the nth season is the nth run of episodes split by a long gap between air dates.
+async fn episode_by_cour(tmdb: &Tmdb, details: &TvDetails, season: Option<u32>, episodes: &[u32]) -> Result<Option<Resolution>> {
+    let Some(season) = season.filter(|&s| s >= 2) else { return Ok(None) };
+    if details.seasons.iter().any(|s| s.season_number == season as i64) {
+        return Ok(None);
+    }
+    let mut regular: Vec<_> = details.seasons.iter().filter(|s| s.season_number > 0).map(|s| s.season_number).collect();
+    regular.sort();
+    let mut aired = Vec::new();
+    for n in regular {
+        for e in tmdb.season(details.id, n).await?.episodes {
+            aired.push((e.season_number, e.episode_number, e.air_date));
+        }
+    }
+    let cours = split_cours(&aired);
+    let Some(cour) = cours.get(season as usize - 1) else { return Ok(None) };
+    let mapped: Option<Vec<_>> = episodes.iter().map(|&e| e.checked_sub(1).and_then(|i| cour.get(i as usize)).copied()).collect();
+    Ok(mapped.filter(|m| !m.is_empty()).map(|eps| Resolution::Episodes { tv: details.id, episodes: eps }))
+}
+
+fn split_cours(aired: &[(i64, i64, Option<String>)]) -> Vec<Vec<(i64, i64)>> {
+    let day = |d: &Option<String>| d.as_deref().and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok());
+    let mut cours: Vec<Vec<(i64, i64)>> = Vec::new();
+    let mut last: Option<chrono::NaiveDate> = None;
+    for (s, e, date) in aired {
+        let date = day(date);
+        let gap = matches!((last, date), (Some(a), Some(b)) if (b - a).num_days() > 60);
+        if cours.is_empty() || gap {
+            cours.push(Vec::new());
+        }
+        cours.last_mut().unwrap().push((*s, *e));
+        last = date.or(last);
+    }
+    cours
 }
 
 pub fn map_episodes(details: &TvDetails, season: Option<u32>, episodes: &[u32]) -> Resolution {
@@ -927,7 +987,17 @@ pub async fn sweep_stale_caches(ctx: &Ctx) -> Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{purge_file_caches, runtime_fit, RuntimeFit};
+    use super::{purge_file_caches, runtime_fit, split_cours, RuntimeFit};
+
+    #[test]
+    fn merged_season_splits_into_cours() {
+        let d = |s: &str| Some(s.to_string());
+        let aired = [
+            (1, 1, d("2023-10-22")), (1, 2, d("2023-10-29")), (1, 3, d("2025-01-10")),
+            (1, 4, None), (1, 5, d("2025-01-24")), (1, 6, d("2026-10-02")),
+        ];
+        assert_eq!(split_cours(&aired), vec![vec![(1, 1), (1, 2)], vec![(1, 3), (1, 4), (1, 5)], vec![(1, 6)]]);
+    }
 
     #[test]
     fn runtime_fit_rejects_shorts_and_episodes() {
