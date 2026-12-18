@@ -120,6 +120,10 @@ fn child(f: &mut (impl Read + Seek), parent: &BoxHeader, kind: &[u8; 4]) -> Opti
     children(f, parent.body, parent.end).into_iter().find(|b| &b.kind == kind)
 }
 
+pub fn find_in(f: &mut (impl Read + Seek), size: u64) -> Option<Vec<Patch>> {
+    find(f, size)
+}
+
 fn find(f: &mut (impl Read + Seek), size: u64) -> Option<Vec<Patch>> {
     let moov = children(f, 0, size).into_iter().find(|b| &b.kind == b"moov")?;
     let mut out = Vec::new();

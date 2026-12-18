@@ -665,6 +665,11 @@ async fn stream(State(ctx): State<Shared>, Path(id): Path<i64>, req: Request) ->
     if let Some(resp) = crate::partial::serve(&ctx, std::path::Path::new(&path), mime, req.headers()).await {
         return resp;
     }
+    if matches!(mime, "video/mp4" | "video/quicktime") {
+        if let Some(layout) = crate::faststart::layout(std::path::Path::new(&path)).await {
+            return Ok(faststart_response(&path, mime, layout, req.headers()));
+        }
+    }
     let mut resp = ServeFile::new_with_mime(&path, &mime.parse().unwrap())
         .oneshot(req)
         .await
@@ -684,6 +689,38 @@ async fn stream(State(ctx): State<Shared>, Path(id): Path<i64>, req: Request) ->
         }
     }
     Ok(resp)
+}
+
+fn faststart_response(path: &str, mime: &'static str, layout: Arc<crate::faststart::Layout>, headers: &axum::http::HeaderMap) -> Response {
+    let size = layout.size;
+    let range = crate::partial::parse_range(headers, size);
+    if headers.contains_key(header::RANGE) && range.is_none() {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::RANGE_NOT_SATISFIABLE;
+        resp.headers_mut().insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes */{size}")).unwrap());
+        return resp;
+    }
+    let (start, end) = range.unwrap_or((0, size.saturating_sub(1)));
+    let mut resp = Response::new(crate::faststart::body(std::path::Path::new(path), layout, start, end));
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
+    h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static(crate::partial::STREAM_CACHE));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(end - start + 1));
+    if let Some(modified) = std::fs::metadata(path).ok().and_then(|m| m.modified().ok()) {
+        if let Ok(v) = HeaderValue::from_str(&httpdate(modified)) {
+            h.insert(header::LAST_MODIFIED, v);
+        }
+    }
+    if range.is_some() {
+        h.insert(header::CONTENT_RANGE, HeaderValue::from_str(&format!("bytes {start}-{end}/{size}")).unwrap());
+        *resp.status_mut() = StatusCode::PARTIAL_CONTENT;
+    }
+    resp
+}
+
+fn httpdate(t: std::time::SystemTime) -> String {
+    chrono::DateTime::<chrono::Utc>::from(t).format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
 /// Finished at 90 %, 2 minutes before the end, or where the credits start, whichever comes first.

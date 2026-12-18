@@ -315,7 +315,7 @@ fn waiting_body(ctx: Shared, path: PathBuf, file: tokio::fs::File, start: u64, e
     axum::body::Body::from_stream(body)
 }
 
-fn parse_range(headers: &HeaderMap, size: u64) -> Option<(u64, u64)> {
+pub(crate) fn parse_range(headers: &HeaderMap, size: u64) -> Option<(u64, u64)> {
     let v = headers.get(header::RANGE)?.to_str().ok()?.strip_prefix("bytes=")?;
     let (a, b) = v.split_once('-')?;
     if a.is_empty() {
