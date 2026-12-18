@@ -666,7 +666,8 @@ async fn stream(State(ctx): State<Shared>, Path(id): Path<i64>, req: Request) ->
         return resp;
     }
     if matches!(mime, "video/mp4" | "video/quicktime") {
-        if let Some(layout) = crate::faststart::layout(std::path::Path::new(&path)).await {
+        let audio = req.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("audio=")?.parse().ok()));
+        if let Some(layout) = crate::faststart::layout(std::path::Path::new(&path), audio).await {
             return Ok(faststart_response(&path, mime, layout, req.headers()));
         }
     }

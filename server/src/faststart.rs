@@ -37,18 +37,21 @@ pub struct Layout {
     pub pieces: Vec<Piece>,
 }
 
-type Key = (u64, SystemTime);
+type Key = (u64, SystemTime, Option<usize>);
 
 /// Rebuilt indexes can be tens of MB, so only the files played most recently keep theirs.
 const KEEP: usize = 4;
 static CACHE: Lazy<Mutex<Vec<(PathBuf, Key, Option<Arc<Layout>>)>>> = Lazy::new(Default::default);
 
-/// The fast-start view of an MP4/MOV file, or `None` when its index already comes first (or it can't be read as one).
-pub async fn layout(path: &Path) -> Option<Arc<Layout>> {
+/// The fast-start view of an MP4/MOV file, or `None` when it needs none: its index already comes first and no audio
+/// track was chosen (or it can't be read as one). With `audio`, the stream index of an audio track, the index lists only
+/// the video tracks and that one: Apple players read every listed track separately and re-fetch the same bytes for each,
+/// which starves playback of files with many audio and subtitle tracks.
+pub async fn layout(path: &Path, audio: Option<usize>) -> Option<Arc<Layout>> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let meta = std::fs::metadata(&path).ok()?;
-        let key = (meta.len(), meta.modified().ok()?);
+        let key = (meta.len(), meta.modified().ok()?, audio);
         {
             let mut cache = CACHE.lock().unwrap();
             if let Some(i) = cache.iter().position(|(p, k, _)| *p == path && *k == key) {
@@ -58,9 +61,9 @@ pub async fn layout(path: &Path) -> Option<Arc<Layout>> {
                 return layout;
             }
         }
-        let layout = build(&mut File::open(&path).ok()?, meta.len()).map(Arc::new);
+        let layout = build(&mut File::open(&path).ok()?, meta.len(), audio).map(Arc::new);
         let mut cache = CACHE.lock().unwrap();
-        cache.retain(|(p, ..)| *p != path);
+        cache.retain(|(p, k, _)| *p != path || k.2 != audio);
         cache.push((path, key, layout.clone()));
         if cache.len() > KEEP {
             cache.remove(0);
@@ -156,7 +159,7 @@ fn header(f: &mut (impl Read + Seek), at: u64, limit: u64) -> Option<BoxHeader> 
     (size >= len && at + size <= limit).then_some(BoxHeader { kind, start: at, end: at + size })
 }
 
-fn build(f: &mut (impl Read + Seek), size: u64) -> Option<Layout> {
+fn build(f: &mut (impl Read + Seek), size: u64, audio: Option<usize>) -> Option<Layout> {
     let mut top = Vec::new();
     let mut at = 0;
     while let Some(b) = header(f, at, size) {
@@ -165,34 +168,51 @@ fn build(f: &mut (impl Read + Seek), size: u64) -> Option<Layout> {
     }
     let moov = top.iter().find(|b| &b.kind == b"moov")?;
     let mdat = top.iter().position(|b| &b.kind == b"mdat")?;
-    if moov.start < top[mdat].start || top.iter().any(|b| &b.kind == b"moof") {
+    if top.iter().any(|b| &b.kind == b"moof") {
         return None;
     }
-    // Before any padding that leads up to the media, so a player reading from the start reaches the index first.
-    let mut first = mdat;
-    while first > 0 && matches!(&top[first - 1].kind, b"free" | b"skip" | b"wide") {
-        first -= 1;
+    let at_end = moov.start > top[mdat].start;
+    if !at_end && audio.is_none() {
+        return None;
     }
-    let insert_at = top[first].start;
+    let insert_at = if at_end {
+        // Before any padding that leads up to the media, so a player reading from the start reaches the index first.
+        let mut first = mdat;
+        while first > 0 && matches!(&top[first - 1].kind, b"free" | b"skip" | b"wide") {
+            first -= 1;
+        }
+        top[first].start
+    } else {
+        moov.start
+    };
     let old_len = moov.end - moov.start;
     let mut raw = vec![0u8; old_len as usize];
     f.seek(SeekFrom::Start(moov.start)).ok()?;
     f.read_exact(&mut raw).ok()?;
     let patches = crate::mp4tag::find_in(f, size).unwrap_or_default();
     crate::mp4tag::patch(&mut raw, moov.start, &patches);
+    if let Some(audio) = audio {
+        match only_tracks(&raw, audio) {
+            Some(fewer) => raw = fewer,
+            None if !at_end => return None,
+            None => {}
+        }
+    }
 
     let entries = count_offsets(&raw);
     // A 32-bit table becomes 64-bit only if its offsets would overflow; decide with the largest shift it could see.
     let worst = old_len + 4 * entries;
     let (moov_start, moov_end) = (moov.start, moov.end);
     let shift = |offset: u64, new_len: u64| -> u64 {
-        if offset >= moov_end {
-            offset + new_len - old_len
+        let o = offset as i128;
+        let moved = if offset >= moov_end {
+            o + new_len as i128 - old_len as i128
         } else if offset >= insert_at {
-            offset + new_len
+            o + new_len as i128
         } else {
-            offset
-        }
+            o
+        };
+        moved.max(0) as u64
     };
     let promote = |offset: u64| shift(offset, worst) > u32::MAX as u64;
     let sized = rewrite(&raw, &|_| 0, &promote)?;
@@ -214,6 +234,45 @@ fn build(f: &mut (impl Read + Seek), size: u64) -> Option<Layout> {
 }
 
 const CONTAINERS: &[&[u8; 4]] = &[b"moov", b"trak", b"mdia", b"minf", b"stbl"];
+
+fn handler(trak: &[u8]) -> Option<[u8; 4]> {
+    let find = |b: &[u8], kind: &[u8; 4]| boxes(b)?.into_iter().find(|(k, ..)| *k == kind).map(|(_, at, head, size)| (at + head, at + size));
+    let (ms, me) = find(trak, b"mdia")?;
+    let (hs, he) = find(&trak[ms..me], b"hdlr")?;
+    trak.get(ms + hs + 8..(ms + he).min(ms + hs + 12)).and_then(|h| h.try_into().ok())
+}
+
+/// `moov` listing only its video tracks and the audio track at stream index `audio`; `None` when that is not an audio
+/// track or nothing would be left out.
+fn only_tracks(moov: &[u8], audio: usize) -> Option<Vec<u8>> {
+    let (kind, at, head, size) = *boxes(moov)?.first()?;
+    if kind != b"moov" {
+        return None;
+    }
+    let body = &moov[at + head..at + size];
+    let mut out = Vec::with_capacity(body.len());
+    let (mut index, mut chosen, mut dropped) = (0, false, false);
+    for (kind, at, head, size) in boxes(body)? {
+        let b = &body[at..at + size];
+        if kind == b"trak" {
+            let h = handler(&body[at + head..at + size]);
+            let keep = h == Some(*b"vide") || (index == audio && h == Some(*b"soun"));
+            chosen |= index == audio && keep;
+            dropped |= !keep;
+            index += 1;
+            if !keep {
+                continue;
+            }
+        }
+        out.extend_from_slice(b);
+    }
+    if !chosen || !dropped {
+        return None;
+    }
+    let mut boxed = Vec::with_capacity(out.len() + 8);
+    write_box(&mut boxed, b"moov", &out);
+    Some(boxed)
+}
 
 fn boxes(b: &[u8]) -> Option<Vec<(&[u8; 4], usize, usize, usize)>> {
     let mut out = Vec::new();
@@ -341,7 +400,7 @@ mod tests {
         let mdat_at = ftyp.len() as u32;
         let chunks = [mdat_at + 8, mdat_at + 40];
         let data = [ftyp.clone(), fbox(b"mdat", &media), moov(&chunks)].concat();
-        let layout = build(&mut Cursor::new(&data), data.len() as u64).unwrap();
+        let layout = build(&mut Cursor::new(&data), data.len() as u64, None).unwrap();
         assert_eq!(layout.size, data.len() as u64);
         let out = served(&data, &layout);
         assert_eq!(out.len(), data.len());
@@ -362,7 +421,7 @@ mod tests {
         let pad = fbox(b"free", &[0; 40]);
         let mdat_at = (ftyp.len() + pad.len()) as u32;
         let data = [ftyp.clone(), pad.clone(), fbox(b"mdat", &[7; 32]), moov(&[mdat_at + 8])].concat();
-        let layout = build(&mut Cursor::new(&data), data.len() as u64).unwrap();
+        let layout = build(&mut Cursor::new(&data), data.len() as u64, None).unwrap();
         let out = served(&data, &layout);
         let moov_len = moov(&[0]).len();
         assert_eq!(&out[ftyp.len() + 4..ftyp.len() + 8], b"moov");
@@ -370,10 +429,36 @@ mod tests {
         assert_eq!(&out[ftyp.len()..ftyp.len() + moov_len], &moov(&[mdat_at + 8 + moov_len as u32])[..]);
     }
 
+    fn trak(handler: &[u8; 4], offsets: &[u32]) -> Vec<u8> {
+        let mut hdlr = vec![0u8; 8];
+        hdlr.extend_from_slice(handler);
+        hdlr.extend_from_slice(&[0u8; 12]);
+        let stbl = fbox(b"stbl", &stco(offsets));
+        fbox(b"trak", &fbox(b"mdia", &[fbox(b"hdlr", &hdlr), fbox(b"minf", &stbl)].concat()))
+    }
+
+    #[test]
+    fn a_chosen_audio_track_leaves_the_others_out() {
+        let ftyp = fbox(b"ftyp", b"isom\0\0\0\0");
+        let tracks = |off: u32| [trak(b"vide", &[off]), trak(b"soun", &[off + 1]), trak(b"soun", &[off + 2]), trak(b"sbtl", &[off + 3])].concat();
+        let full = fbox(b"moov", &tracks(0));
+        let mdat_at = (ftyp.len() + full.len()) as u32;
+        let data = [ftyp.clone(), fbox(b"moov", &tracks(mdat_at + 8)), fbox(b"mdat", &[5; 16])].concat();
+        let layout = build(&mut Cursor::new(&data), data.len() as u64, Some(2)).unwrap();
+        let out = served(&data, &layout);
+        let kept = [trak(b"vide", &[0]), trak(b"soun", &[0])].concat();
+        let shrink = (full.len() - fbox(b"moov", &kept).len()) as u32;
+        let want = fbox(b"moov", &[trak(b"vide", &[mdat_at + 8 - shrink]), trak(b"soun", &[mdat_at + 10 - shrink])].concat());
+        assert_eq!(&out[ftyp.len()..ftyp.len() + want.len()], &want[..]);
+        assert_eq!(&out[ftyp.len() + want.len() + 4..ftyp.len() + want.len() + 8], b"mdat");
+        assert_eq!(out.len() as u64, layout.size);
+        assert!(build(&mut Cursor::new(&data), data.len() as u64, Some(3)).is_none());
+    }
+
     #[test]
     fn index_already_first_is_left_alone() {
         let data = [fbox(b"ftyp", b"isom\0\0\0\0"), moov(&[100]), fbox(b"mdat", &[0; 16])].concat();
-        assert!(build(&mut Cursor::new(&data), data.len() as u64).is_none());
+        assert!(build(&mut Cursor::new(&data), data.len() as u64, None).is_none());
     }
 
     #[test]

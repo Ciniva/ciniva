@@ -59,12 +59,17 @@ function directPlayable(file, audio) {
   const v = p.video;
   if (v.dolby_vision_profile === 5 && !(isApple && can('video/mp4; codecs="dvh1.05.06"'))) return false;
   if (v.hdr && !hdrDisplay()) return false;
-  if (audio && audio !== defaultAudio(p)) return false;
+  // The server serves MP4s with only the chosen audio track; other containers play their default one.
+  if (audio && audio !== defaultAudio(p) && !isMp4(file)) return false;
   const vc = videoCodec(v);
   const ac = audio ? audioCodec(audio) : null;
   if (!vc || (audio && !ac)) return false;
   const type = `${mime}; codecs="${[vc, ac].filter(Boolean).join(',')}"`;
   return mkv ? can(type) : testVideo.canPlayType(type) !== '';
+}
+
+function isMp4(file) {
+  return ['mp4', 'm4v', 'mov'].includes(file.path.split('.').pop().toLowerCase());
 }
 
 function canCopyVideo(v) {
@@ -301,7 +306,7 @@ export async function openPlayer({ fileId, title, subtitle, startAt, next, reuse
     if (direct) {
       state.mode = 'direct';
       state.plan = null;
-      video.src = url(`${base}/stream`);
+      video.src = url(`${base}/stream`, isMp4(file) && audio ? { audio: audio.index } : {});
       video.addEventListener('loadedmetadata', () => { if (position) video.currentTime = position; }, { once: true });
     } else {
       state.mode = 'hls';
